@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.21.0
+
+- House meter (#97): the new option `house_entity` (also in the
+  integration's options) takes a meter of the house itself, downstream of
+  the battery and the solar inverter. The house curve, its steps and its
+  peaks then come from it, and the residual is that meter minus the
+  sub-meters: grid, solar and battery sensors read at different instants
+  (a cloud integration polled every few seconds) no longer make false steps
+  when the battery starts or stops or a cloud passes. They are still read
+  for the day totals and the night threshold. The late solar readings are
+  not set aside with such a meter, and `slow_solar_meter` is not reported.
+  The live view follows the same meter, and does not mark a power change as
+  doubtful because the production moved with it. A sensor missing from Home
+  Assistant is reported as unavailable, and the analysis goes back to grid
+  + solar + battery. Off by default: nothing changes without it.
+- The meter must be downstream of the battery and the inverter and upstream
+  of every sub-meter that is subtracted; a grid power sensor is still
+  needed, for the day's import and export.
+- With a house meter the reactive power (#112) is not read: its sensor is
+  the grid meter's, and a power change of the house is not one of the grid.
+  The report says so (`quality.reactive`: `reason: "house_meter"`). The
+  adaptive threshold, the cold appliances and the long small uses read the
+  house meter's curve as they read any other.
+- `tools/benchmark.py --house ENTITY`, also read by `--from-report`.
+- Integration 0.18.0: the *House power* field in the options, English and
+  French.
+
 ## 0.20.1
 
 - Long small uses beside a connected appliance (#115). While an appliance

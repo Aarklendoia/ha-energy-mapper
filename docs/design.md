@@ -369,6 +369,24 @@ flowchart TD
   one (the declared sensor would otherwise be subtracted behind it).
 - The grid meter drives the timeline: one sample per grid reading. Other series are
   piecewise constant (Home Assistant records a state when it changes).
+- **House meter** (#97, `house_entity`, only by hand: the Energy dashboard has no such
+  source). A meter downstream of the battery and the inverter drives the timeline instead
+  and gives `Sample.house`; grid, PV and battery are held at its readings (as the
+  sub-meters: 5 minutes, then 0) and only feed the totals, `Sample.pv` for the night
+  threshold, and the peaks' breakdown. Meters polled at different instants (a cloud
+  battery, a late inverter) then make no false step, so the solar doubt (§ 4.2,
+  `hold_doubtful` / `SolarHold`) and `slow_solar_meter` are off; an unknown PV no longer
+  makes the house unknown. For the same reason the live detector marks no step `pv_moved`
+  (§ 9). What reads the curve after the detector (the small uses, the cold appliances,
+  § 4.12–4.14) reads this one unchanged; the night threshold and the cold appliances' quiet
+  hours still follow the production, although it no longer disturbs the curve (kept as it
+  is: lifting it is a separate, measured change). The reactive power (§ 4.15) is the grid
+  meter's while the steps are the house meter's: it is not read (`quality.reactive`:
+  `usable` false, `reason: "house_meter"`). The meter must sit upstream of every sub-meter
+  subtracted from it; nothing can check that. `derive()` still needs a grid power sensor
+  (`no_grid` otherwise), and drops a `house_entity` absent from the states
+  (finding `unavailable`), back to grid + PV + battery. `SampleBuilder` follows the same
+  rule (the night and live samples stay equal, tested).
 - **Unavailable sources**: PV keeps its last value for 5 minutes, then counts 0 if it was
   already near zero (night, ≤ 50 W) and *unknown* otherwise (an inverter timeout in daylight
   must not create a multi-kW fake step); samples with unknown PV have no house value. Sub-meters

@@ -586,7 +586,8 @@ class LiveDetector:
     interval that sizes the detector windows (the night's is the median of
     the day; None estimates it from the last readings). A step is marked
     ``pv_moved`` when the PV median moved by at least ``pv_moved_w``
-    (default: half the step threshold) across it.
+    (default: half the step threshold) across it; never with a house meter
+    (#97), whose value does not hold the production.
 
     With the night threshold (``config.low_step_threshold()``, #77), smaller
     steps are kept where the PV production stays near zero around them, as
@@ -641,7 +642,12 @@ class LiveDetector:
             noise=config.noise_config(),
         )
         # the solar doubt (#86): the samples wait here until theirs is known
-        self.hold = SolarHold(solar_doubt_limit(config.step_threshold_w)) if config.pv_entity else None
+        # no solar doubt with a house meter (#97): the production is not in the house value
+        self.hold = (
+            SolarHold(solar_doubt_limit(config.step_threshold_w))
+            if config.pv_entity and not config.house_entity
+            else None
+        )
         self.pairer = LivePairer(first_id=first_event_id)
         self.ranker = CandidateRanker(registry, local_hour)
         self.pv_moved_w = pv_moved_w if pv_moved_w is not None else 0.5 * config.step_threshold_w
@@ -799,6 +805,10 @@ class LiveDetector:
         return statistics.median(self._pv_v[i:]) < PV_QUIET_W
 
     def _pv_moved(self, ts: float) -> bool:
+        if self.config.house_entity:
+            # a house meter (#97): the production is not in the house value,
+            # a cloud moves no step
+            return False
         w = self.stream.window_s
         i = bisect.bisect_left(self._pv_ts, ts - w)
         j = bisect.bisect_left(self._pv_ts, ts)
