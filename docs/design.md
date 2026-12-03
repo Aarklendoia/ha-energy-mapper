@@ -230,7 +230,15 @@ signatures run in their `activations` (a cycling session is one striped block; t
 has no individual cycles), or where the curve has their power when the report has no
 activations for them; switched loads run where the per-minute curve has some of their power
 and each measured or estimated device where it is above its standby (`seriesPeriods`, the
-same periods the list counts; one row per device since #64, see *What used energy*). `visibleBlocks` clips the periods to the window, merges those
+same periods the list counts; one row per device since #64, see *What used energy*). The
+running floor (`runningFloor`) of a device is a tenth of its highest power of the day, at
+least 5 W; for a measured device (integration 0.27.0+, #144) also its standby plus half of it
+and at least 5 W more, the standby being the 10th percentile of its power over the day: a
+charger with no car whose standby wanders between 1 and 7 W, or a rack drawing 50 W all day,
+has no run at all (its energy, no blocks) instead of a run at each crossing of 5 W. An
+estimated device has no standby of its own (its power is its on-power while its state says
+on), so a light on all along is one run. Limit: a device on more than 90 % of the day has
+its lowest running level taken as its standby. `visibleBlocks` clips the periods to the window, merges those
 closer than about 2 px (1/600 of the window) and keeps a minimum width so a one-minute run
 stays visible. Unnamed signatures have dashed blocks and their provisional name in italics.
 A day whose curve is pruned still shows the signature rows (from the activations), without

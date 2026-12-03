@@ -24,6 +24,7 @@ import {
   statsDays,
   summary,
   unexplainedShare,
+  runningFloor,
   seriesPeriods,
   timeSpan,
   usageDetail,
@@ -640,6 +641,53 @@ test("devices: one series and one row each, instead of the aggregated ones", () 
   near(kwh.estimated, 0.01);
   assert.deepEqual(categorySeries(stack, "measured", null), ["sub:sensor.dryer_plug_power", "sub:sensor.tv_plug_power"]);
   assert.deepEqual(categorySeries(stack, "estimated", null), ["sub:sensor.lights_power"]);
+});
+
+test("devices: a measured device that only did its standby has no run (#144)", () => {
+  const r = devicesReport();
+  // a charger with no car: its standby wanders between 3 and 7 W, half of
+  // it above 5 W
+  const charger = [4, 6, 3, 7, 4, 6, 3, 5, 6, 4];
+  r.submeters!.push({
+    entity_id: "sensor.charger_power",
+    name: "Charger",
+    estimated: false,
+    energy_kwh: 0.0008,
+    power: charger.map((w, i) => [i, w]),
+  });
+  r.curve.forEach((p, i) => (p.submetered += charger[i]));
+  // a rack drawing about 50 W all along
+  const rack = [50, 52, 49, 55, 51, 50, 53, 50, 49, 52];
+  r.submeters!.push({ entity_id: "sensor.rack_power", name: "Rack", estimated: false, energy_kwh: 0.0085, power: rack.map((w, i) => [i, w]) });
+  r.curve.forEach((p, i) => (p.submetered += rack[i]));
+  const e = expandSubmeters(r);
+  const rows = usageRows(e, null);
+  for (const name of ["Charger", "Rack"]) {
+    const row = rows.find((x) => x.name === name)!;
+    assert.equal(row.runs, null, name);
+    assert.equal(row.span, null, name);
+    assert.equal(usageDetail(row, tEn, en), "measured");
+    const series = stackSeries(e, null).find((s) => s.id === row.id)!;
+    assert.deepEqual(seriesPeriods(e.curve, series), []);
+  }
+  // a device with a standby still runs where it rises clearly above it
+  const tv = rows.find((x) => x.name === "Television")!;
+  assert.equal(tv.runs, 1);
+  assert.deepEqual(tv.span, [H8 + 120, H8 + 360]);
+});
+
+test("devices: the running floor of a measured device and of an estimated one", () => {
+  const curve = expandSubmeters(devicesReport()).curve;
+  const stack = stackSeries(expandSubmeters(devicesReport()), null);
+  const floor = (id: string) => runningFloor(curve, stack.find((s) => s.id === id)!);
+  // off most of the time: a tenth of its highest power
+  assert.equal(floor("sub:sensor.dryer_plug_power"), 200);
+  // a standby of 1 W: 5 W above it at least, under a tenth of 100 W
+  assert.equal(floor("sub:sensor.tv_plug_power"), 10);
+  // an estimated device on all along is not a standby
+  assert.equal(floor("sub:sensor.lights_power"), 6);
+  // the aggregated series have no floor
+  assert.equal(floor("other"), 0);
 });
 
 test("devices: a summary (curve pruned) still has one row each", () => {

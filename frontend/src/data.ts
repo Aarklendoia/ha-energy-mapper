@@ -398,12 +398,20 @@ function curveStep(curve: CurvePoint[]): number {
 
 /** Power (W) above which a series counts as running: 0, and for one measured
  * or estimated device (#64) a tenth of its highest power of the day, at
- * least 5 W, so that its standby is not a run. */
+ * least 5 W. A measured device's standby is not a run either (#144): the
+ * floor is at least its standby plus half of it (and 5 W more), the standby
+ * being the 10th percentile of its power over the day, so that a device that
+ * did only its standby has no run, even when that standby wanders around
+ * 5 W or draws 50 W all day. An estimated device has no standby of its own:
+ * its power is its on-power when its state says it is on. */
 export function runningFloor(curve: CurvePoint[], series: StackSeries): number {
   if (!series.entity_id) return 0;
-  let max = 0;
-  for (const p of curve) max = Math.max(max, seriesValue(p, series));
-  return Math.max(5, max / 10);
+  const values = curve.map((p) => seriesValue(p, series)).sort((a, b) => a - b);
+  const max = values.length ? values[values.length - 1] : 0;
+  const floor = Math.max(5, max / 10);
+  if (series.kind !== "submetered" || !values.length) return floor;
+  const standby = values[Math.floor((values.length - 1) / 10)];
+  return Math.max(floor, standby + Math.max(5, standby / 2));
 }
 
 /** The periods (s) where a series has some power in the curve (more than

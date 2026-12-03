@@ -325,7 +325,8 @@ now, below). The tab and the day are kept in the address, so a view can be bookm
   smart plug and each sensor is a row of its own, *measured* or *estimated*, with its runs
   above its standby (add-on 0.28.0 and integration 0.24.0; beyond the 8 largest of the day
   they are folded into *Other plugs and sensors*; days analysed by an older add-on keep one
-  row for all of them). Base load and unexplained are rows too. Appliances still to name
+  row for all of them). A plug or sensor that only drew its standby that day (a charger with
+  no car) has no runs, only its kWh (integration 0.27.0). Base load and unexplained are rows too. Appliances still to name
   are in italics with a dashed dot. Select a row to highlight that appliance in the timeline;
   administrators can open an unnamed one in *To review*.
 - **Peaks**: the day's top episodes (up to 5) with what was running at the maximum and the
@@ -1063,7 +1064,9 @@ dans l'adresse : une vue peut être mise en favori.
   ligne, *mesuré* ou *estimé*, avec ses périodes de marche au-dessus de sa veille (add-on
   0.28.0 et intégration 0.24.0 ; au-delà des 8 plus gros de la journée, ils sont regroupés
   dans *Autres prises et capteurs* ; les jours analysés par un add-on plus ancien gardent une
-  seule ligne pour tous). La consommation de fond et le non expliqué sont aussi des lignes. Les appareils à nommer sont en italique
+  seule ligne pour tous). Une prise ou un capteur qui n'a consommé que sa veille ce jour-là
+  (une borne sans voiture) n'a pas de période de marche, seulement ses kWh (intégration
+  0.27.0). La consommation de fond et le non expliqué sont aussi des lignes. Les appareils à nommer sont en italique
   avec un point en pointillés. Sélectionnez une ligne pour mettre l'appareil en évidence dans
   la frise ; les administrateurs peuvent ouvrir l'examen d'un appareil sans nom.
 - **Pics** : les épisodes les plus hauts de la journée (jusqu'à 5) avec ce qui tournait au
