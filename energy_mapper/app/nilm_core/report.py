@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from dataclasses import replace as _copy
 from itertools import pairwise
+from typing import NamedTuple
 
 from .activations import (
     Activation,
@@ -21,6 +22,7 @@ from .cold import detect as detect_cold
 from .cycles import CycleConfig, Phase, attribute, find_cycles, find_skeletons, own_uses
 from .cycles import absorb as absorb_cycles
 from .known import PROFILED, KnownLoad, SwitchedLoadConfig, explain_low_steps, resolve_switched_load
+from .pulses import PULSES, PulseConfig, find_trains, unresolved
 from .quality import meter_quality
 from .reactive import (
     POWER_FACTOR,
@@ -171,6 +173,13 @@ class AnalysisConfig:
     # looked for even without ``variable_blocks``, and absorb the uses their
     # modulation made inside them
     variable_models: list[dict] = field(default_factory=list)
+    # pulse trains (#134, off by default): the irregular pulses of a heating
+    # element (an oven holding its temperature), read on the readings
+    # themselves, are one cycling use of the pulse's power (:mod:`.pulses`);
+    # the trains the step engine did not resolve are taken off the curve
+    # before the steps are looked for
+    pulse_trains: bool = False
+    pulses: PulseConfig = PULSES
 
     def low_step_threshold(self) -> float | None:
         """The night threshold when it applies (a PV meter, lower than the
@@ -288,6 +297,58 @@ def _detect(
             if not step.low:  # explained as without the low steps
                 echoes.feed(step, window_s, merge_s)
     return steps, echoes, window_s, points, known
+
+
+class _Stepwise(NamedTuple):
+    """What the step engine made of the samples (:func:`analyze`)."""
+
+    points: list
+    held: list
+    every_step: list
+    echoes: object
+    window_s: float
+    read: list
+    read_from: list
+    steps: list
+    known: list
+    base_est: float
+    every: list
+    candidates: list
+    paired: list  # the validated pairs, before the bursts and the cycles take theirs
+
+
+def same_pairs(kept: list[Activation], steps: list[Step]) -> list[Activation]:
+    """The pairs ``kept`` from a first reading of the curve, made again with
+    the ``steps`` of a second one: a pair whose two steps are there again
+    (same time, same size within 1 W, free) is paired first, as it was."""
+    free = {s.ts: s for s in steps if not s.explained_by and not s.used}
+    out = []
+    for a in kept:
+        again = [free.get(s.ts) for s in a.steps]
+        if len(again) != 2 or any(
+            n is None or n.used or abs(n.delta - s.delta) > 1.0 for n, s in zip(again, a.steps, strict=True)
+        ):
+            continue
+        for n in again:
+            n.used = True
+        out.append(_copy(a, steps=again))
+    return out
+
+
+def _paired(steps: list[Step], kept: list[Activation] | None) -> list[Activation]:
+    """The pairs of ``steps``; ``kept`` (:func:`same_pairs`) are made first."""
+    if not kept:
+        return pair_steps(steps)
+    return sorted([*same_pairs(kept, steps), *pair_steps(steps)], key=lambda a: a.start)
+
+
+def _without(samples, taken: dict[float, float]):
+    """``samples`` without the watts the pulse trains ``taken`` at each
+    reading (#134)."""
+    return [
+        s if s.residual is None or s.ts not in taken else _copy(s, residual=s.residual - taken[s.ts])
+        for s in samples
+    ]
 
 
 SMALL_TOL_W = 20.0  # a small use's two steps agree within this, or the 25 % of pair_steps
@@ -544,16 +605,25 @@ def _samples(histories: dict[str, list[tuple[float, str]]], config: AnalysisConf
     return samples, pv
 
 
-def _stepped(samples, histories, config: AnalysisConfig, base_w: float, until: float, interval_s: float):
+def _stepped(
+    samples,
+    histories,
+    config: AnalysisConfig,
+    base_w: float,
+    until: float,
+    interval_s: float,
+    kept: list[Activation] | None = None,
+):
     """The curve as the cycles read it: the residual points, the uses the
     steps of the fixed thresholds make (sessions and pairs) and the switched
-    loads; the steps found with the meter's reporting interval ``interval_s``."""
+    loads; the steps found with the meter's reporting interval ``interval_s``.
+    ``kept``: the pairs that stay as a first reading made them (#134)."""
     every_step, _, _, _, _ = _detect(samples, config, interval_s=interval_s)
     steps = [s for s in every_step if not s.low]
     points = [(s.ts, s.residual) for s in samples if s.residual is not None]
     known = resolve_known(histories, config, steps, points, until)
     sessions = find_cycling_sessions(steps)
-    pairs = validate_activations(pair_steps(steps), points, base_w)
+    pairs = validate_activations(_paired(steps, kept), points, base_w)
     sessions, pairs = group_bursts(sessions, pairs)
     return points, sessions + pairs, known
 
@@ -566,6 +636,8 @@ def _ahead_view(
     uses: list[Activation],
     end: float,
     interval_s: float | None,
+    taken: dict[float, float] | None = None,
+    kept: list[Activation] | None = None,
 ):
     """What the cycles read when the hours after the day are known (#131):
     the same curve going on after ``end``, and its uses. A use the day's own
@@ -574,12 +646,17 @@ def _ahead_view(
     (:func:`~.cycles.own_uses`): the day's analysis is not changed by what
     follows it. The steps are found with the day's own reporting interval
     (``interval_s``), so that they are the day's up to midnight. Returns
-    ``(points, uses, switched loads)``."""
+    ``(points, uses, switched loads)``. ``taken``, ``kept``: the pulse trains
+    taken off the day's curve and the pairs kept from its first reading
+    (#134), so that the cycles read the curve the day's analysis read."""
     until = max((rows[-1][0] for rows in ahead.values() if rows), default=end)
     merged = {e: [*histories.get(e, ()), *ahead.get(e, ())] for e in {*histories, *ahead}}
     # the steps of the fixed thresholds are the same with and without the option (#88)
     plain = _copy(config, adaptive_threshold=False)
-    points, found, known = _stepped(_samples(merged, plain)[0], merged, plain, base_w, until, interval_s)
+    samples = _samples(merged, plain)[0]
+    if taken:
+        samples = _without(samples, taken)
+    points, found, known = _stepped(samples, merged, plain, base_w, until, interval_s, kept)
     own = {(a.start, a.end, a.cycling): a for a in uses}
     return points, [own.get((a.start, a.end, a.cycling), a) for a in found], known
 
@@ -608,28 +685,6 @@ def analyze(
         return scaled(parse_numeric(histories.get(entity, [])), config.scales.get(entity, 1.0), invert)
 
     samples, pv = _samples(histories, config)
-    points = [(s.ts, s.residual) for s in samples if s.residual is not None]
-
-    held: list[float] = []  # samples set aside: their solar production was in doubt (#86)
-    every_step, echoes, window_s, read, read_from = _detect(samples, config, held)
-    # the low steps of the adaptive threshold (#88) are kept apart: what
-    # follows sees the steps of the fixed thresholds, as without the option
-    steps = [s for s in every_step if not s.low]
-    known = resolve_known(histories, config, steps, points, end)
-    sessions = find_cycling_sessions(steps)
-    pairs = pair_steps(steps)
-    in_period = [p for p in points if start <= p[0] < end]
-    base_est = base_load(_minute_means(in_period))
-    pairs = validate_activations(pairs, points, base_est)
-    sessions, pairs = group_bursts(sessions, pairs)  # a thermostat's bursts: one cycling use (#87)
-    uses = sessions + pairs
-    # the cycles' view: the day's curve and uses, going on after midnight
-    # when the hours after it are given (#131)
-    view, seen, switched = points, uses, known
-    if ahead and any(ahead.values()):
-        interval = meter_interval([t for t, _ in read])
-        view, seen, switched = _ahead_view(histories, ahead, config, base_est, uses, end, interval)
-    candidates = find_cycles(view, base_est, seen, switched, start, end, config.cycles, carried=True)
     templates = {}
     for tid, phases in (config.cycle_templates or {}).items():
         try:
@@ -637,25 +692,100 @@ def analyze(
         except (KeyError, TypeError, ValueError):
             continue
     templates = {k: v for k, v in templates.items() if v}
-    every = attribute(candidates, seen, templates, config.cycles)
-    # then the cycles whose low phases the curve does not show, from their heatings
-    skeletons = find_skeletons(
-        view, base_est, every, templates, switched, start, end, config.cycles, carried=True
-    )
-    every = absorb_cycles(skeletons, every)
-    if seen is not uses:
-        every = own_uses(every, uses, seen, config.cycles)
-    # a cycle that began the day before is reported by that day (#131)
-    candidates = sorted((c for c in [*candidates, *skeletons] if not c.carried), key=lambda c: c.start)
-    acts = [a for a in every if a.end > start and a.start < end]
+    analysed = samples  # what the step engine reads: the samples, without the pulse trains (#134)
+    taken: dict[float, float] = {}  # the watts of those trains, by reading
+
+    def stepwise(kept: list[Activation] | None = None) -> _Stepwise:
+        """The step engine on ``analysed``: steps, switched loads, uses,
+        cycles. ``kept``: the pairs of a first reading that stay as they
+        were (their two steps are found again and paired first)."""
+        points = [(s.ts, s.residual) for s in analysed if s.residual is not None]
+        held: list[float] = []  # samples set aside: their solar production was in doubt (#86)
+        every_step, echoes, window_s, read, read_from = _detect(analysed, config, held)
+        # the low steps of the adaptive threshold (#88) are kept apart: what
+        # follows sees the steps of the fixed thresholds, as without the option
+        steps = [s for s in every_step if not s.low]
+        known = resolve_known(histories, config, steps, points, end)
+        sessions = find_cycling_sessions(steps)
+        pairs = _paired(steps, kept)
+        in_period = [p for p in points if start <= p[0] < end]
+        base_est = base_load(_minute_means(in_period))
+        pairs = validate_activations(pairs, points, base_est)
+        paired = list(pairs)
+        sessions, pairs = group_bursts(sessions, pairs)  # a thermostat's bursts: one cycling use (#87)
+        uses = sessions + pairs
+        # the cycles' view: the day's curve and uses, going on after midnight
+        # when the hours after it are given (#131)
+        view, seen, switched = points, uses, known
+        if ahead and any(ahead.values()):
+            interval = meter_interval([t for t, _ in read])
+            view, seen, switched = _ahead_view(
+                histories, ahead, config, base_est, uses, end, interval, taken, kept
+            )
+        candidates = find_cycles(view, base_est, seen, switched, start, end, config.cycles, carried=True)
+        every = attribute(candidates, seen, templates, config.cycles)
+        # then the cycles whose low phases the curve does not show, from their heatings
+        skeletons = find_skeletons(
+            view, base_est, every, templates, switched, start, end, config.cycles, carried=True
+        )
+        every = absorb_cycles(skeletons, every)
+        if seen is not uses:
+            every = own_uses(every, uses, seen, config.cycles)
+        # a cycle that began the day before is reported by that day (#131)
+        candidates = sorted((c for c in [*candidates, *skeletons] if not c.carried), key=lambda c: c.start)
+        return _Stepwise(
+            points, held, every_step, echoes, window_s, read, read_from, steps, known, base_est, every,
+            candidates, paired,
+        )  # fmt: skip
+
+    result = stepwise()
+    trains: list[Activation] = []
+    if config.pulse_trains:
+        # pulse trains (#134): those the step engine did not resolve are taken
+        # off the curve, and the step engine reads what is left
+        explained = [s.ts for s in result.every_step if s.explained_by]
+        # on the points the detector read: the solar doubt set aside (#86)
+        found = find_trains(result.read, config.step_threshold_w, config.pulses, blocked=explained)
+        found = unresolved(found, result.every, config.pulses, margin_s=result.window_s)
+        if found:
+            for train in found:
+                for i, w in train.taken.items():
+                    ts = result.read[i][0]
+                    taken[ts] = taken.get(ts, 0.0) + w
+            analysed = _without(samples, taken)
+            # nothing changes away from the trains: a pair with no end in one stays
+            spans = [(t.start - result.window_s, t.end + result.window_s) for t in found]
+            away = [
+                a for a in result.paired if not any(a0 <= s.ts <= a1 for s in a.steps for a0, a1 in spans)
+            ]
+            result = stepwise(away)
+            trains = [a for a in (t.activation() for t in found) if a.end > start and a.start < end]
+    (
+        points,
+        held,
+        every_step,
+        echoes,
+        window_s,
+        read,
+        read_from,
+        steps,
+        known,
+        base_est,
+        every,
+        candidates,
+        _,
+    ) = result
+    # the pulse trains are uses and signatures; ``every`` stays what the curve
+    # read by the step engine holds
+    acts = [*(a for a in every if a.end > start and a.start < end), *trains]
     signatures = cluster(acts, local_hour=local_hour)
     adaptive = {}
     reactive: Reactive | None = None
     if config.adaptive_threshold:
         # the reactive step of each step (#112): only with a sensor for it
-        reactive = reactive_of(histories, config, samples)
+        reactive = reactive_of(histories, config, analysed)
         if reactive is not None:
-            reactive.measure(every_step, window_s, _reactive_hours(samples, config))
+            reactive.measure(every_step, window_s, _reactive_hours(analysed, config))
             for a in every:  # a property of the uses made of two steps
                 if (
                     len(a.steps) == 2
@@ -986,6 +1116,9 @@ def _activation(a) -> dict:
         out.update({"small": True, "how": small_how(a), "on": a.ends[0], "off": a.ends[1]})
         if a.taught:  # ... by the template of a taught appliance (#80): its registry id
             out["taught"] = a.taught
+    if getattr(a, "pulses", False):
+        # a pulse train (#134): read on the readings, not from steps
+        out["pulses"] = True
     if getattr(a, "blocks", None):
         # a burst series (#87): when it was on, the bursts closer than the
         # session gap as one block
