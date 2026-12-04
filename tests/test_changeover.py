@@ -185,10 +185,11 @@ class AnalysisTests(unittest.TestCase):
         self.assertNotIn((1500, 21), found)
         self.assertNotIn((2200, 3), found)
 
-    def test_the_heating_is_a_use_while_the_burst_has_no_end(self):
-        # the fall after a silence of the meter is another matter (#149)
+    def test_the_burst_ends_in_a_silence_of_the_meter(self):
+        # the changeover gives the burst its on-step, the level held through
+        # the silence its off-step (#149)
         points = silent(readings(heating()), BURST_ON + DT, BURST_OFF)
-        self.assertIn((1500, 21), uses(run(points)))
+        self.assertEqual(uses(run(points)), [(1500, 21), (2200, 3)])
 
     def test_under_a_load_running_for_hours(self):
         long = Steady(DAY0 + 20 * HOUR, DAY0 + 23.5 * HOUR, 600.0)
