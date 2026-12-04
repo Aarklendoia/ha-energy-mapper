@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription
@@ -27,6 +27,23 @@ from .coordinator import EnergyMapperConfigEntry, EnergyMapperCoordinator
 
 PARALLEL_UPDATES = 0
 MANUFACTURER = "Energy Mapper"
+
+
+def device_info_dict(info: DeviceInfo) -> dict[str, Any]:
+    """``info`` as the keyword arguments of the device registry: a mapping
+    until Home Assistant 2026.11, a dataclass since 2026.12, whose unpacking
+    is deprecated (it stops working in 2027.12, #146)."""
+    as_dict = getattr(info, "as_dict", None)
+    return as_dict() if callable(as_dict) else dict(info)
+
+
+def device_info_supports(key: str) -> bool:
+    """Whether ``DeviceInfo`` has the field ``key`` (``via_device_id``: Home
+    Assistant 2026.8+), read from the dataclass fields since 2026.12 rather
+    than from ``__optional_keys__``, deprecated there (#146)."""
+    if is_dataclass(DeviceInfo):
+        return key in {f.name for f in fields(DeviceInfo)}
+    return key in getattr(DeviceInfo, "__optional_keys__", ())
 
 
 def _ts(value: Any) -> dt.datetime | None:
@@ -136,11 +153,11 @@ async def async_setup_entry(
     coordinator = entry.runtime_data.coordinator
     # the service device first: the appliance devices are linked to it
     service = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, **service_device(coordinator)
+        config_entry_id=entry.entry_id, **device_info_dict(service_device(coordinator))
     )
     via: dict[str, Any] = (
         {"via_device_id": service.id}
-        if "via_device_id" in DeviceInfo.__optional_keys__  # Home Assistant 2026.8+
+        if device_info_supports("via_device_id")  # Home Assistant 2026.8+
         else {"via_device": (DOMAIN, entry.entry_id)}
     )
     async_add_entities(ServiceSensor(coordinator, d) for d in SERVICE_SENSORS)
