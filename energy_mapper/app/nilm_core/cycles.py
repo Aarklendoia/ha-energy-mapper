@@ -11,9 +11,10 @@ threshold). This module adds a light, deterministic layer on top of it:
    the minutes where the load stays above the base by at least ``low_w``
    (a local threshold far below the step threshold) are grouped, pauses
    shorter than ``max_gap_s`` included. A group of ``min_cycle_s`` to
-   ``max_cycle_s`` with at least ``min_low_s`` of activity outside its heating
-   phases is a candidate. Its own power, minute by minute, is the load minus
-   the base, the switched loads and the activations that are not part of it
+   ``max_cycle_s`` with at least ``min_low_s`` of activity under the heating
+   power outside its heating phases is a candidate (not one heating and the
+   house's loads going on after it, #177). Its own power, minute by minute,
+   is the load minus the base, the switched loads and the activations that are not part of it
    (those overlapping its edges, or long ones such as a water heater).
 2. **Phases** (:func:`segment`): the per-minute power is classified (heat,
    motor, idle), smoothed, split into runs, and runs shorter than
@@ -52,10 +53,22 @@ besides their heatings (:func:`attribute`, :func:`_left`).
 More than a cycle in a candidate (#161). Nothing on a day's curve tells an
 unrelated heating of the cycle's own power from a heating of it, nor two
 runs back to back from one long programme: the day keeps what it finds as
-candidates (a chain of heatings is only cut at the longest cycle), and the
+candidates (a chain of heatings longer than the longest cycle is only cut
+in two, where its pieces are the shortest, #177), and the
 registry looks for the programmes it has seen whole inside the candidates
 that are like no other (:func:`adopt`); a single heating seen only between
 the heatings of a programme's cycles is no programme (:func:`between`).
+
+What is no candidate (#177). A cycle with one heating is a cycle by its low
+activity alone, and two things look like it on a day's curve. A heating
+followed by the evening's loads (a kettle, then lights and a television for
+hours): the low activity does not end with the candidate, which is cut at
+``max_after_s``, and weighs more than the heating; both together drop it (a
+long wash after a heating goes on too, but weighs less; an activity that
+ends is an appliance's as far as the day tells). And a heating the steps
+paired in part (an undeclared water heater): what goes on at the heating
+power is no low activity, and a heating phase longer than ``long_s`` is no
+cycle's.
 
 A cycle and midnight (#131). A day's analysis reads the hours before it (the
 context) and, for the cycles, a few hours after it (``lookahead_s``): a
@@ -322,16 +335,24 @@ class _Load:
         v = self.load[i] if 0 <= i < self.n else None
         return 0.0 if v is None else v - self.base_w - self.claimed(i, others)
 
+    def around(
+        self, i0: int, i1: int, others: Sequence[Activation], cfg: CycleConfig
+    ) -> tuple[float | None, float | None]:
+        """The medians of what the load draws above the base (not claimed by
+        ``others``) in the ``local_base_s`` before ``[i0, i1)`` and after it
+        (None without data)."""
+        k = max(int(cfg.local_base_s // self.res), 1)
+        sides: list[float | None] = []
+        for a, b in ((i0 - k, i0), (i1, i1 + k)):
+            vals = [self.own(j, others) for j in range(max(a, 0), min(b, self.n)) if self.load[j] is not None]
+            sides.append(statistics.median(vals) if vals else None)
+        return sides[0], sides[1]
+
     def local_base(self, i0: int, i1: int, others: Sequence[Activation], cfg: CycleConfig) -> float:
         """What the load around ``[i0, i1)`` draws above the base (not
         claimed by ``others``): the lower of the medians of the windows
         before and after it, at least 0."""
-        k = max(int(cfg.local_base_s // self.res), 1)
-        sides = []
-        for a, b in ((i0 - k, i0), (i1, i1 + k)):
-            vals = [self.own(j, others) for j in range(max(a, 0), min(b, self.n)) if self.load[j] is not None]
-            if vals:
-                sides.append(statistics.median(vals))
+        sides = [v for v in self.around(i0, i1, others, cfg) if v is not None]
         return max(min(sides), 0.0) if sides else 0.0
 
 
@@ -366,18 +387,14 @@ def _chains(heats: Sequence[Activation], cfg: CycleConfig) -> list[list[Activati
     most ``bridge_s`` before its start, the closest in power of such chains,
     or starts one. The chains may interleave (#132): what heats at another
     power between two heatings of an appliance, or over them, is in a chain
-    of its own. A chain never spans more than the longest cycle (#161): the
-    heating that would make it longer starts the next one (two runs back to
-    back, a heater cycling for hours), instead of a chain no cycle fits."""
+    of its own. A chain never spans more than the longest cycle (#161): one
+    that does (two runs back to back, a heater cycling for hours) is cut
+    (:func:`_cut`), instead of a chain no cycle fits. Returned in the order
+    of their first heating."""
     chains: list[list[Activation]] = []
-    longest = cfg.max_cycle_s - cfg.resolution_s
     for a in heats:
         near = [
-            c
-            for c in chains
-            if a.start - c[-1].end <= cfg.bridge_s
-            and _similar(a, c[-1], cfg.bridge_tol)
-            and a.end - c[0].start <= longest
+            c for c in chains if a.start - c[-1].end <= cfg.bridge_s and _similar(a, c[-1], cfg.bridge_tol)
         ]
         if near:
             # the closest in power, then the latest (#161): a heating of
@@ -386,7 +403,33 @@ def _chains(heats: Sequence[Activation], cfg: CycleConfig) -> list[list[Activati
             min(near, key=lambda c: (abs(a.power_w - c[-1].power_w), -c[-1].end)).append(a)
         else:
             chains.append([a])
-    return chains
+    longest = cfg.max_cycle_s - cfg.resolution_s
+    out = [piece for c in chains for piece in _cut(c, longest)]
+    out.sort(key=lambda c: c[0].start)  # stable: equal starts keep their order
+    return out
+
+
+def _cut(chain: list[Activation], longest: float) -> list[list[Activation]]:
+    """A chain of heatings that spans more than ``longest`` holds more than a
+    cycle, and is cut in two between the heatings that leave the longer of
+    the two pieces the shortest (#177), each piece cut again while too long.
+    Two runs back to back are two pieces of about one length, whatever the
+    number of heatings of each: h1 h2 | h1 h2, and with a kettle of that
+    power an hour before the first run, k h1 h2 | h1 h2. Cutting at the
+    heating that makes the chain too long (add-on 0.47.0) gave h1 h2 h1 | h2
+    for the former. Between two cuts as good, the one in the longest pause,
+    then the latest."""
+    if len(chain) < 2 or chain[-1].end - chain[0].start <= longest:
+        return [chain]
+    k = min(
+        range(1, len(chain)),
+        key=lambda k: (
+            max(chain[k - 1].end - chain[0].start, chain[-1].end - chain[k].start),
+            chain[k - 1].end - chain[k].start,
+            -k,
+        ),
+    )
+    return [*_cut(chain[:k], longest), *_cut(chain[k:], longest)]
 
 
 def _same_power(a: Sequence[Activation], b: Sequence[Activation], cfg: CycleConfig) -> bool:
@@ -571,17 +614,34 @@ def find_cycles(
         heat = [a for a in members if heating(a)]
         if not any(_is_anchor(a, cfg) for a in heat):
             continue
-        low_s = 0.0
+        # what it draws under the heating power outside its heatings: its low
+        # activity. A heating the steps did not pair whole (a water heater
+        # for three hours, of which they made a use of 50 minutes) is none (#177)
+        low_s = low_ws = heat_ws = 0.0
         for k, p in enumerate(raw):
             b0 = seg0 + k * res
-            if p >= cfg.low_w and not any(a.start < b0 + res and a.end > b0 for a in heat):
+            if any(a.start < b0 + res and a.end > b0 for a in heat):
+                heat_ws += p * res
+            elif cfg.low_w <= p < cfg.heat_w:
                 low_s += res
+                low_ws += p * res
         # two heatings apart need no activity between them: it may be under the noise
         apart = max(a.start for a in heat) - min(a.end for a in heat) >= cfg.min_phase_s
-        if low_s < cfg.min_low_s and not apart:
-            continue
+        if not apart:
+            if low_s < cfg.min_low_s:
+                continue
+            # one heating, and the low activity is all that makes it a cycle:
+            # not when the house goes on drawing it after the candidate's end
+            # and it weighs more than the heating (a kettle or an oven, then
+            # the evening's lights and television, #177)
+            after = L.around(i0, i1, others, cfg)[1]
+            if low_ws > heat_ws and after is not None and after - local >= cfg.low_w:
+                continue
         phases = _phases(raw, seg0, res, members, cfg)
         if not any(p.kind == HEAT for p in phases):
+            continue
+        # nothing heats for that long in a cycle (as the activations, ``long_s``)
+        if any(p.kind == HEAT and p.duration_s > cfg.long_s for p in phases):
             continue
         out.append(
             Cycle(
@@ -1060,9 +1120,11 @@ def adopt(
     For each candidate of a cluster smaller than ``min_size`` (not
     recurring) with more heating phases than such a template, the template's
     heatings are looked for among them (:func:`_inside`); within
-    ``max_distance``, nearest first and a heating phase used once, the part
-    of the candidate they span (:func:`_part`, marked ``part``) joins the
-    cluster, and the candidate leaves its own. No cluster is made this way,
+    ``max_distance``, the clusters that recur (``min_size``) first (#177),
+    then nearest first and a heating phase used once, the part of the
+    candidate they span (:func:`_part`, marked ``part``) joins the cluster,
+    and the candidate leaves its own. A cluster that gave a candidate away
+    adopts nothing, and one that adopted gives nothing away. No cluster is made this way,
     and the templates stay those of the candidates that are a cycle whole
     (:func:`template_of`). Returns the clusters (the empty ones left out)."""
     cfg = config or CycleConfig()
@@ -1070,6 +1132,7 @@ def adopt(
     templates = {k: t for k, c in enumerate(clusters) if len(c) >= seed and skeleton(t := template_of(c))}
     if not templates:
         return clusters
+    home = {id(s): j for j, c in enumerate(clusters) for s in c}
     found = []
     for j, c in enumerate(clusters):
         if len(c) >= min_size:
@@ -1080,15 +1143,27 @@ def adopt(
                     continue
                 for d, chosen in _inside(s, t, cfg):
                     if d <= max_distance:
-                        found.append((d, s.start, k, chosen, s))
+                        found.append((len(clusters[k]) < min_size, d, s.start, k, chosen, s))
     used: set[tuple[int, int]] = set()
     gone: set[int] = set()
-    for _, _, k, chosen, s in sorted(found, key=lambda x: x[:4]):
-        if any((id(s), i) in used for i in chosen):
+    left: set[int] = set()  # clusters a candidate left
+    grown: set[int] = set()  # clusters a part joined
+    parts: list[tuple[int, Sample]] = []
+    # the programmes that recur first, then the nearest (#177): a programme
+    # seen twice does not take the heatings of one seen three times; and a
+    # cluster that gave a candidate away adopts nothing, as one that adopted
+    # gives nothing away (its parts would be a cluster of their own)
+    for _, _, _, k, chosen, s in sorted(found, key=lambda x: x[:5]):
+        j = home[id(s)]
+        if k in left or j in grown or any((id(s), i) in used for i in chosen):
             continue
         used.update((id(s), i) for i in chosen)
         gone.add(id(s))
-        clusters[k].append(_part(s, templates[k], chosen))
+        left.add(j)
+        grown.add(k)
+        parts.append((k, _part(s, templates[k], chosen)))
+    for k, part in parts:
+        clusters[k].append(part)
     return [m for c in clusters if (m := [s for s in c if id(s) not in gone])]
 
 
