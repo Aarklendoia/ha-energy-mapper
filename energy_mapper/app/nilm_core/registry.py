@@ -37,7 +37,10 @@ Multi-phase appliances (#26) are learned here too: the candidate cycles of
 the stored days (``cycles`` of the day summaries) are clustered on their
 phase sequences (:mod:`.cycles`), and each recurring cluster (at least
 ``min_cycles``) is a signature of kind ``multiphase`` (band ``cycle``, id
-``cycle-<heating power>w``) with its template in ``phases``. Its identity
+``cycle-<heating power>w``) with its template in ``phases``. A cluster seen
+whole twice also takes its cycles found inside the candidates that recur
+nowhere (#161, :func:`.cycles.adopt`), and a single heating seen only
+between the heatings of another programme makes no signature. Its identity
 follows the previous signature whose template is within ``cycle_distance``.
 Recognised cycles (activations with ``multiphase``) are not clustered with
 the steady ones.
@@ -764,6 +767,9 @@ def _multiphase(
             if phases and sample.end > sample.start:
                 samples.append(sample)
     clusters = mp.cluster(samples, config.cycle_distance)
+    # the programmes that recur, found again inside the candidates that hold
+    # more than a cycle (#161)
+    clusters = mp.adopt(clusters, config.cycle_distance, config.min_cycles)
     clusters.sort(key=lambda m: (-sum(s.weight for s in m), m[0].start))
     templates = [mp.template_of(m) for m in clusters]
     olds = [s for s in prev_sigs.values() if _group_of(s["kind"], s["band"]) == MULTIPHASE]
@@ -797,8 +803,13 @@ def _multiphase(
     out: list[dict] = []
     made: dict[int, dict] = {}
     for i, members in enumerate(clusters):
-        if i not in ids and len(members) < config.min_cycles:
-            continue  # not recurring (yet)
+        if i not in ids:
+            # a single heating between the heatings of a programme that
+            # recurs is in that cycle's low activity: seen only there, it is
+            # no appliance of its own (#161)
+            hosts = [s for k, c in enumerate(clusters) if k != i and len(c) >= config.min_cycles for s in c]
+            if sum(not mp.between(s, hosts) for s in members) < config.min_cycles:
+                continue  # not recurring (yet)
         sid = ids.get(i) or _new_id(MULTIPHASE, [_SampleAct(s) for s in members], used_ids)
         used_ids.add(sid)
         old = prev_sigs.get(sid)
@@ -1092,7 +1103,13 @@ def _multiphase_stats(sid, members, template, old, now, days_w, config, local_ho
         ],
         "created_at": (old or {}).get("created_at") or now,
         "phases": [p.to_dict() for p in template],
-        "cycle_kwh": _r(weighted_median((s.energy_kwh, s.weight) for s in members), 3),
+        # of the candidates that are the cycle whole (#161)
+        "cycle_kwh": _r(
+            weighted_median(
+                (s.energy_kwh, s.weight) for s in ([s for s in members if not s.part] or members)
+            ),
+            3,
+        ),
     }
     if old and old.get("review"):
         sig["review"] = old["review"]
