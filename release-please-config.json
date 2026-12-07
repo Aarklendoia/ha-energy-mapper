@@ -10,7 +10,7 @@
       "package-name": "energy_mapper",
       "changelog-path": "energy_mapper/CHANGELOG.md",
       "extra-files": [
-        { "type": "yaml", "path": "energy_mapper/config.yaml", "jsonpath": "$.version" },
+        { "type": "generic", "path": "energy_mapper/config.yaml" },
         { "type": "json", "path": "custom_components/energy_mapper/manifest.json", "jsonpath": "$.version" },
         { "type": "generic", "path": "energy_mapper/app/const.py" }
       ]
