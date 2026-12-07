@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f6f8b"/>
+      <stop offset="1" stop-color="#16425b"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <!-- house -->
+  <path d="M44 120 L128 50 L212 120" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M66 106 V200 H190 V106" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- power steps: the signature of an appliance switching on and off -->
+  <path d="M82 178 H102 V150 H126 V124 H148 V160 H174" fill="none" stroke="#ffc94a" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
